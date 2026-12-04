@@ -479,6 +479,90 @@ Managed blocks sit between `# bugnet begin` and `# bugnet end`. A rewrite rename
 the old one. When the rename fails with `EBUSY` or `EXDEV`, as on a bind-mounted `/etc/hosts`,
 it rewrites the file in place under `flock`. Lines outside the block are kept.
 
+## Agent
+
+`agent [--port 52] [--root DIR]` answers the host on vsock port 52 inside a `self` guest. It
+listens on any CID through raw `AF_VSOCK` syscalls and asks for no token: the guest kernel has
+no vsock loopback, so only the host reaches it. `--root` maps every path under `DIR`, for tests.
+The guest's init starts it as root at `oom_score_adj` -1000. Each command it runs starts at 0, so
+the kernel's OOM killer can still pick a command.
+
+Each connection carries one call. A frame is a kind byte, a 4-byte big-endian length and at most
+1 MiB of payload (`agentwire`). The host sends one `req` frame of JSON, at most 64 KiB, within
+10 s. The agent answers with `out` or `data` frames and an `end` frame of JSON, then closes.
+Zero fields are left out of the JSON, and no string in it holds invalid UTF-8. The agent sends
+at most one frame a millisecond, gathering the output written meanwhile, so it stays under the
+host's cap of 2,000 frames a second.
+
+| Call | Request | Answer |
+|---|---|---|
+| `ping` | | `end` |
+| `exec` | `argv`, `cwd`, `env` | `out` frames, then `end` with `exit` |
+| `read` | `path`, `offset`, `length` | `data` frames, then `end` with `eof` |
+| `open_read` | `path`, `offset` | `end` with `entry`, `data` frames, then `end` with `eof` |
+| `write` | `path`, `size`, `mode`, `sha256` | `end` once `size` bytes came in `data` frames |
+| `open_write` | as `write` | `end` with `entry` once the bytes came and the host committed |
+| `list` | `path`, `depth`, `limit` | `end` with `entries` and `truncated` |
+| `stat` | `path` | `end` with `entry` |
+| `realpath` | `path` | `end` with `path` |
+| `identity` | `clock`, `entropy`, `machine_id`, `boot_id` | `end` |
+
+An `end` with a `code` reports a failure: `not_found`, `no_space`, `invalid` or `internal`. A
+request the agent cannot read or does not know, or a field outside its range, is `invalid`. An
+`entry` holds `Path`, `Size`, `IsDir`, `Regular`, `Mode` and `ModUnixNano`. `Mode` is Go's
+`fs.FileMode` as a number, type bits included, so a symlink carries `ModeSymlink` (`1 << 27`).
+
+Paths are absolute, or relative to `/root`. Every call but `realpath` cleans them first, so a
+`..` never looks through a symlink. A path longer than 4,096
+bytes or holding NUL is `invalid`. A path that does not exist, or runs through a file, is
+`not_found`, except where a write would create it.
+
+`exec`:
+
+- It runs `argv` with no shell in a process group of its own. `cwd` defaults to `/root`, or `/`
+  where `/root` is missing. The environment is `PATH` and `HOME=/root`, then `env`. Stdin and
+  stderr are `/dev/null`; stdout streams as it comes.
+- A command that cannot start, such as one missing from `PATH`, is `invalid`.
+- `exit` is the command's code, or 128 plus the signal that ended it.
+- Once the command exits, the call ends when stdout closes, when 100 ms pass with no output, or
+  1 s after the exit. A child left running keeps running.
+- Any frame or a close from the host before the `end` kills the whole process group.
+
+Files:
+
+- `read` follows symlinks and reads a regular file only. `eof` is true when the bytes reach the
+  end of the file.
+- `open_read` never follows a final symlink. Its first `end` carries the file as opened, then
+  exactly the bytes from `offset` to that size follow, so a file that grows is cut at its size
+  at open. A file that shrinks meanwhile ends with `internal`, never padding. An `offset` past
+  the size is `invalid`.
+- Neither waits on a FIFO; anything but a regular file is `invalid`.
+- `write` and `open_write` make missing parents (0755) and fill a hidden temporary file beside
+  the path. `mode` takes permission bits only, and the file gets it exactly, whatever the umask.
+  The file replaces the path by rename only once complete: for `write` at its last byte, for
+  `open_write` when the host commits with an `end` frame of `{}` after the bytes. A wrong
+  `sha256`, a wrong byte count or a close before then leaves the old file and no temporary file.
+  A full disk is `no_space`. After refusing a write mid-stream, the agent drops what the host
+  still sends for up to 5 s before it closes, so the host reads the `end` first.
+- `stat` uses `lstat`, so a final symlink is the link itself.
+- `list` walks breadth first down to `depth` levels, sorted by name within each batch of 1,024
+  names, never into a symlink. It stops at `limit` entries, at 1,000 directories, or when the
+  `end` would pass 64 KiB, and sets `truncated` when entries were left out. A name that is not
+  UTF-8 is left out and also sets `truncated`.
+- `realpath` resolves like `realpath -m`: symlinks are followed one name at a time, and missing
+  names are kept as written. Over 40 symlinks is `invalid`.
+
+`identity` runs once after a restore, before the VM counts as ready:
+
+1. sets the clock to `clock` (Unix nanoseconds) with `clock_settime`;
+2. adds the 32 bytes of `entropy` with `RNDADDENTROPY`, then forces `RNDRESEEDCRNG`;
+3. writes `machine_id` (32 lowercase hex digits) to `/etc/machine-id`, 0444, by rename;
+4. writes `boot_id` (a lowercase UUID) to `/run/bugnet/boot_id` and bind-mounts that file over
+   `/proc/sys/kernel/random/boot_id`, once; a later call rewrites the file under the mount.
+
+A malformed field is `invalid`, and a step that fails is `internal`, with the later steps left
+undone.
+
 ## Transfer helpers
 
 The router runs these through `sudo -n` for a staged transfer, where the exec user cannot reach

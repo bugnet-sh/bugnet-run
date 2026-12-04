@@ -2,22 +2,28 @@
 package runner
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 
+	"github.com/bugnet-sh/bugnet-run/agentwire"
 	"github.com/bugnet-sh/bugnet-run/frame"
+	"github.com/bugnet-sh/bugnet-run/internal/agent"
 	"github.com/bugnet-sh/bugnet-run/internal/egress"
 	"github.com/bugnet-sh/bugnet-run/internal/gate"
 	"github.com/bugnet-sh/bugnet-run/internal/harden"
 	"github.com/bugnet-sh/bugnet-run/internal/sample"
+	"github.com/bugnet-sh/bugnet-run/internal/sandbox"
 	"github.com/bugnet-sh/bugnet-run/internal/setup"
 	"github.com/bugnet-sh/bugnet-run/internal/sshup"
 	"github.com/bugnet-sh/bugnet-run/internal/xfer"
@@ -95,6 +101,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return xfer.StageOut(rest, stdout, stderr)
 	case "place":
 		return xfer.Place(rest, stdout, stderr)
+	case "agent":
+		return runAgent(rest, stdout, stderr)
 	case "ping":
 		if err := frame.Encode(stdout, frame.Frame{Kind: frame.KindPong}); err != nil {
 			return failed(stderr, err)
@@ -103,6 +111,35 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	default:
 		return badArgs(stdout, stderr, fmt.Errorf("unknown subcommand %q", name))
 	}
+}
+
+/* Agent */
+
+// runAgent answers the host's calls on vsock until SIGTERM or an interrupt
+func runAgent(args []string, stdout, stderr io.Writer) int {
+	flags := newFlags("agent")
+	port := flags.Uint("port", agentwire.Port, "vsock port to listen on")
+	rootDir := flags.String("root", "", "directory every sandbox path maps under")
+	if err := parseFlags(flags, args); err != nil {
+		return badArgs(stdout, stderr, err)
+	}
+	if *port == 0 || *port > math.MaxUint32 {
+		return badArgs(stdout, stderr, fmt.Errorf("port %d", *port))
+	}
+	if _, err := sandbox.NewRoot(*rootDir); err != nil {
+		return badArgs(stdout, stderr, err)
+	}
+	l, err := agent.ListenVsock(uint32(*port))
+	if err != nil {
+		return failed(stderr, err)
+	}
+	signal.Ignore(syscall.SIGHUP)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	if err := agent.Serve(ctx, l, agent.Options{Root: *rootDir}); err != nil {
+		return failed(stderr, err)
+	}
+	return exitOK
 }
 
 /* Failures */
