@@ -570,6 +570,45 @@ Files:
 A malformed field is `invalid`, and a step that fails is `internal`, with the later steps left
 undone.
 
+## Init
+
+`init` is PID 1 of a `self` guest. The kernel runs it as `/sbin/bugnet-init`, a link to
+`/usr/local/lib/bugnet/bugnet-run`, with `init=/sbin/bugnet-init`. Under that name it ignores its
+arguments, which are the words of the kernel command line the kernel did not take.
+`bugnet-run init` takes no flags. Either refuses with `bad_args` unless it runs as PID 1.
+
+It first mounts these, in order, skipping a target that is a mount point already, as `/dev` is
+when the kernel mounts it at boot:
+
+| Target | Type | Options |
+|---|---|---|
+| `/proc` | `proc` | `nosuid,nodev,noexec` |
+| `/sys` | `sysfs` | `nosuid,nodev,noexec` |
+| `/dev` | `devtmpfs` | `nosuid`, `mode=0755` |
+| `/dev/pts` | `devpts` | `nosuid,noexec`, `gid=5,mode=0620,ptmxmode=0666` |
+| `/dev/shm` | `tmpfs` | `nosuid,nodev`, `mode=1777` |
+| `/run` | `tmpfs` | `nosuid,nodev`, `mode=0755` |
+| `/tmp` | `tmpfs` | `nosuid,nodev`, `mode=1777` |
+| `/sys/fs/cgroup` | `cgroup2` | `nosuid,nodev,noexec` |
+
+Files under `/tmp`, `/run` and `/dev/shm` live in the guest's memory. Then it links `/dev/fd`,
+`/dev/stdin`, `/dev/stdout` and `/dev/stderr` into `/proc/self/fd` where nothing is there yet,
+since devtmpfs has none of them. It brings up `lo`, since the kernel's `ip=` argument sets up
+only `eth0`. It sets its own `oom_score_adj` to -1000, which the agent inherits.
+
+Then it starts `/usr/local/lib/bugnet/bugnet-run agent` from `/` in a session of its own, with
+`PATH` and `HOME=/root`, stdin on `/dev/null`, stdout and stderr on `/dev/kmsg`, and every signal
+at its default action, none blocked. When the agent ends, init starts it again at once, or 1 s
+after its last start if it ran for less. It reaps every child, the orphans the kernel hands PID 1
+included, as soon as `SIGCHLD` comes.
+
+A failed step is written to `/dev/kmsg` as a line starting `bugnet-init:`, which the guest's
+`dmesg` shows, and never stops init. Init catches every signal and acts on `SIGCHLD` alone, since
+a Go program ends on `SIGTERM`, `SIGHUP` and others by default and PID 1 ending panics the kernel.
+With no systemd, `/run/systemd/system` never exists in the fresh `/run`, so `setup` and `respawn`
+start services with `setsid`. If the agent dies during an `exec`, the command keeps running: init
+cannot tell its process group from the services and background jobs earlier calls left.
+
 ## Transfer helpers
 
 The router runs these through `sudo -n` for a staged transfer, where the exec user cannot reach

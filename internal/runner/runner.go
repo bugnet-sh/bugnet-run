@@ -23,6 +23,7 @@ import (
 	"github.com/bugnet-sh/bugnet-run/internal/egress"
 	"github.com/bugnet-sh/bugnet-run/internal/gate"
 	"github.com/bugnet-sh/bugnet-run/internal/harden"
+	"github.com/bugnet-sh/bugnet-run/internal/initd"
 	"github.com/bugnet-sh/bugnet-run/internal/sample"
 	"github.com/bugnet-sh/bugnet-run/internal/sandbox"
 	"github.com/bugnet-sh/bugnet-run/internal/setup"
@@ -60,6 +61,20 @@ const (
 	stateExited  = "exited"
 	stateLost    = "lost"
 )
+
+// initName is the name the kernel runs bugnet-run by as a guest's init
+const initName = "bugnet-init"
+
+// Main runs bugnet-run as argv names it, init under initName whatever arguments the kernel passed
+func Main(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) > 0 && filepath.Base(argv[0]) == initName {
+		return runInit(nil, stdout, stderr)
+	}
+	if len(argv) == 0 {
+		return Run(nil, stdout, stderr)
+	}
+	return Run(argv[1:], stdout, stderr)
+}
 
 // Run executes the subcommand named by args[0] and returns the process exit status
 func Run(args []string, stdout, stderr io.Writer) int {
@@ -104,6 +119,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return xfer.Place(rest, stdout, stderr)
 	case "agent":
 		return runAgent(rest, stdout, stderr)
+	case "init":
+		return runInit(rest, stdout, stderr)
 	case "ping":
 		if err := frame.Encode(stdout, frame.Frame{Kind: frame.KindPong}); err != nil {
 			return failed(stderr, err)
@@ -149,6 +166,19 @@ func serveAgent(l net.Listener, root string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	return agent.Serve(ctx, l, agent.Options{Root: root})
+}
+
+/* Init */
+
+// runInit becomes a self guest's init, which only PID 1 may be, and never returns there
+func runInit(args []string, stdout, stderr io.Writer) int {
+	if err := parseFlags(newFlags("init"), args); err != nil {
+		return badArgs(stdout, stderr, err)
+	}
+	if pid := os.Getpid(); pid != 1 {
+		return badArgs(stdout, stderr, fmt.Errorf("init runs only as PID 1, not pid %d", pid))
+	}
+	return initd.Run(context.Background(), initd.Guest())
 }
 
 /* Failures */
