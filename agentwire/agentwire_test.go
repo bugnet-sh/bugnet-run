@@ -376,8 +376,15 @@ func TestJSONCap(t *testing.T) {
 		}
 	}
 	r := NewReader(&buf, l)
-	at, _ := r.Next()
-	over, _ := r.Next()
+	// The frame cap is 1 MiB, so both frames pass and only DecodeJSON holds the JSON cap
+	at, err := r.Next()
+	if err != nil {
+		t.Fatalf("a frame of 64 KiB: %v", err)
+	}
+	over, err := r.Next()
+	if err != nil {
+		t.Fatalf("a frame of 64 KiB + 1: %v", err)
+	}
 	var req Request
 	if err := DecodeJSON(at, l, &req); err != nil || req.Call != CallPing {
 		t.Fatalf("a req of 64 KiB got %+v and %v", req.Call, err)

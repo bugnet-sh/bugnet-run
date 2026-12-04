@@ -97,8 +97,10 @@ func TestContainerBugnetInitAsPID1(t *testing.T) {
 		filepath.Join(tree, "usr/sbin/bugnet-init")); err != nil {
 		t.Fatal(err)
 	}
+	// Init must raise the hard limit too, beyond what the container starts with
 	id := docker(t, "create", "--cap-add", "SYS_ADMIN", "--cap-add", "SYS_RESOURCE",
-		"--security-opt", "apparmor=unconfined", "debian:12", "/sbin/bugnet-init")
+		"--security-opt", "apparmor=unconfined", "--ulimit", "nofile=1024:4096", "debian:12",
+		"/sbin/bugnet-init")
 	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", id).Run() })
 	docker(t, "cp", tree+"/.", id+":/")
 	docker(t, "start", id)
@@ -114,6 +116,9 @@ func TestContainerBugnetInitAsPID1(t *testing.T) {
 	}
 	eq(t, inContainer(t, id, `tr '\0' ' ' < /proc/1/cmdline`), "/sbin/bugnet-init")
 	eq(t, inContainer(t, id, "cat /proc/1/oom_score_adj"), "-1000")
+	eq(t, inContainer(t, id, "awk '/^Max open files/ {print $4, $5}' /proc/1/limits"),
+		"1048576 1048576")
+	eq(t, inContainer(t, id, "hostname"), "bugnet")
 	eq(t, inContainer(t, id, "stat -f -c %T /run"), "tmpfs")
 	eq(t, inContainer(t, id, "stat -c %a /run/lock"), "1777")
 	// /tmp stays on the root filesystem, the container's own here

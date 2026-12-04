@@ -4,10 +4,37 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
+	"runtime"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
+
+// The group stands for one that took a cancelled group's number after the agent reaped its leader
+func TestKillGroupRepeatsOnlyOffLinux(t *testing.T) {
+	cmd := exec.Command("sleep", "60")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	killGroup(cmd.Process.Pid)
+	select {
+	case <-exited:
+		if runtime.GOOS == "linux" {
+			t.Fatal("killGroup killed a group on Linux, where the first kill reached every member")
+		}
+	case <-time.After(300 * time.Millisecond):
+		_ = cmd.Process.Kill()
+		<-exited
+		if runtime.GOOS != "linux" {
+			t.Fatal("killGroup left the group running off Linux")
+		}
+	}
+}
 
 // A host slower than quietAfterExit must not cost the bytes still in the pipe at the exit
 func TestPumpKeepsPipedBytesWhileTheHostIsSlow(t *testing.T) {

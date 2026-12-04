@@ -28,3 +28,6 @@ func awaitExit(cmd *exec.Cmd) {
 		}
 	}
 }
+
+// killGroup does nothing, since one kill reached every member and a repeat may hit a reused number
+func killGroup(int) {}

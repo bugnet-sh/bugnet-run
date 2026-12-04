@@ -3,7 +3,10 @@ package initd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bugnet-sh/bugnet-run/agentwire"
+	realagent "github.com/bugnet-sh/bugnet-run/internal/agent"
 	"github.com/bugnet-sh/bugnet-run/internal/sandbox"
 )
 
@@ -23,7 +28,31 @@ const containerImage = "debian:12"
 // insideEnv marks a run of this package's test binary inside a container, where it is PID 1
 const insideEnv = "BUGNET_INITD_IN_CONTAINER"
 
+// agentSocketEnv has this package's test binary serve the real agent on that Unix socket
+const agentSocketEnv = "BUGNET_INITD_AGENT_SOCKET"
+
 func inside() bool { return os.Getenv(insideEnv) == "1" }
+
+func TestMain(m *testing.M) {
+	if socket := os.Getenv(agentSocketEnv); socket != "" {
+		os.Exit(serveAgent(socket))
+	}
+	os.Exit(m.Run())
+}
+
+// serveAgent answers agent calls on a Unix socket in place of vsock, which Docker refuses
+func serveAgent(socket string) int {
+	_ = os.Remove(socket)
+	l, err := net.Listen("unix", socket)
+	if err == nil {
+		err = realagent.Serve(context.Background(), l, realagent.Options{})
+	}
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "agent on %s: %v\n", socket, err)
+		return 1
+	}
+	return 0
+}
 
 // runInside runs one test of this package as PID 1 of a fresh container started with flags
 func runInside(t *testing.T, test string, flags ...string) {
@@ -230,6 +259,37 @@ func TestContainerMounts(t *testing.T) {
 	}
 }
 
+// The container starts with a lower limit and another hostname, so only init can pass this
+func TestContainerOpenFilesAndHostname(t *testing.T) {
+	if !inside() {
+		runInside(t, "TestContainerOpenFilesAndHostname", "--ulimit", "nofile=1024:4096",
+			"--cap-add", "SYS_ADMIN", "--cap-add", "SYS_RESOURCE")
+		return
+	}
+	pidIs1(t)
+	var lim syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil || lim.Max != 4096 {
+		t.Fatalf("the container starts with open files %+v (%v), want a hard limit of 4096", lim,
+			err)
+	}
+	if name, _ := os.Hostname(); name == "bugnet" {
+		t.Fatal("the container starts with the hostname bugnet")
+	}
+	guest := GuestPlan()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(t.TempDir(), "agent.sock")
+	launch(t, Options{Plan: Plan{Hostname: guest.Hostname, OpenFiles: guest.OpenFiles},
+		Agent: []string{self}, Env: append(os.Environ(), agentSocketEnv+"="+socket),
+		Log: os.Stderr})
+	got := execThrough(t, socket, "ulimit -S -n; ulimit -H -n; hostname")
+	if want := "1048576\n1048576\nbugnet\n"; got != want {
+		t.Fatalf("an exec through the agent printed %q, want %q", got, want)
+	}
+}
+
 // A new network namespace starts with lo down, as a booted kernel may leave it
 func TestContainerLinkUp(t *testing.T) {
 	if !inside() {
@@ -313,6 +373,53 @@ func testPlan(t *testing.T) Plan {
 	}
 	t.Fatal("the guest's plan mounts no devtmpfs")
 	return plan
+}
+
+// execThrough runs script with sh through the exec call of the agent on socket and returns stdout
+func execThrough(t *testing.T, socket, script string) string {
+	t.Helper()
+	var c net.Conn
+	for end := time.Now().Add(5 * time.Second); ; {
+		var err error
+		if c, err = net.Dial("unix", socket); err == nil {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("no agent on %s within 5 s: %v", socket, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	defer func() { _ = c.Close() }()
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	req, err := json.Marshal(agentwire.Request{Call: agentwire.CallExec,
+		Argv: []string{"sh", "-c", script}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := agentwire.WriteFrame(c, agentwire.Frame{Kind: agentwire.KindReq,
+		Payload: req}); err != nil {
+		t.Fatal(err)
+	}
+	var out []byte
+	rd := agentwire.NewReader(c, agentwire.DefaultLimits())
+	for {
+		f, err := rd.Next()
+		if err != nil {
+			t.Fatalf("after %q from the exec: %v", out, err)
+		}
+		if f.Kind == agentwire.KindOut {
+			out = append(out, f.Payload...)
+			continue
+		}
+		var e agentwire.End
+		if err := agentwire.DecodeJSON(f, agentwire.DefaultLimits(), &e); err != nil {
+			t.Fatal(err)
+		}
+		if e.Code != "" || e.Exit == nil || *e.Exit != 0 {
+			t.Fatalf("the exec ended with %+v after %q", e, out)
+		}
+		return string(out)
+	}
 }
 
 // checkAgent wants pid to run protected from the OOM killer with no signal ignored or blocked

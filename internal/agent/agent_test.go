@@ -976,6 +976,43 @@ func TestListDepthAndLimit(t *testing.T) {
 		Depth: 1}).end(t), agentwire.CodeNotFound)
 }
 
+// A walk reads at most 1,000 directories, the top one included, and says so when it stops short
+func TestListStopsAtMaxListDirs(t *testing.T) {
+	opt, root := rooted(t)
+	// An mtime at the epoch leaves ModUnixNano out, so 1,000 entries fit in one end
+	epoch := time.Unix(0, 0)
+	for i := range 1000 {
+		dir := filepath.Join(root, "d", fmt.Sprintf("%04d", i))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(dir, epoch, epoch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := func(depth int) agentwire.End {
+		t.Helper()
+		return call(t, opt, agentwire.Request{Call: agentwire.CallList, Path: "/d",
+			Depth: depth}).end(t)
+	}
+	if e := list(1); len(e.Entries) != 1000 || e.Truncated {
+		t.Fatalf("depth 1 listed %d entries truncated %v, want 1000 in full", len(e.Entries),
+			e.Truncated)
+	}
+	// Depth 2 has the top and its 1,000 subdirectories to read
+	if e := list(2); len(e.Entries) != 1000 || !e.Truncated {
+		t.Fatalf("1,001 directories listed %d entries truncated %v, want 1000 and truncated",
+			len(e.Entries), e.Truncated)
+	}
+	if err := os.Remove(filepath.Join(root, "d", "0999")); err != nil {
+		t.Fatal(err)
+	}
+	if e := list(2); len(e.Entries) != 999 || e.Truncated {
+		t.Fatalf("1,000 directories listed %d entries truncated %v, want 999 in full",
+			len(e.Entries), e.Truncated)
+	}
+}
+
 func TestListEndFitsJSONCap(t *testing.T) {
 	opt, root := rooted(t)
 	dir := filepath.Join(root, "many")

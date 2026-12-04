@@ -26,9 +26,6 @@ const (
 	pipeChunk = 64 << 10
 	// quietAfterExit ends the output of an exited command once its stdout stays empty this long
 	quietAfterExit = 100 * time.Millisecond
-	// groupKills and groupKillGap bound how long a cancel keeps killing a process group
-	groupKills   = 100
-	groupKillGap = 10 * time.Millisecond
 	// entropyLen is the host random bytes an identity call mixes into the kernel
 	entropyLen = 32
 )
@@ -151,16 +148,6 @@ func reap(cmd *exec.Cmd, exited <-chan struct{}) *os.ProcessState {
 		_ = cmd.Wait()
 	}
 	return cmd.ProcessState
-}
-
-// killGroup kills the group again until it is empty, since a child forked during a kill escapes it
-func killGroup(pgid int) {
-	for range groupKills {
-		if syscall.Kill(-pgid, syscall.SIGKILL) != nil {
-			return
-		}
-		time.Sleep(groupKillGap)
-	}
 }
 
 // pump passes each read of r on until r ends, a read after the exit waiting quietAfterExit at most

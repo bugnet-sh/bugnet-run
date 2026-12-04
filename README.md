@@ -515,9 +515,9 @@ request the agent cannot read or does not know, or a field outside its range, is
 `fs.FileMode` as a number, type bits included, so a symlink carries `ModeSymlink` (`1 << 27`).
 
 Paths are absolute, or relative to `/root`. Every call but `realpath` cleans them first, so a
-`..` never looks through a symlink. A path longer than 4,096
-bytes or holding NUL is `invalid`. A path that does not exist, or runs through a file, is
-`not_found`, except where a write would create it.
+`..` never looks through a symlink. A path longer than 4,096 bytes or holding NUL is `invalid`.
+A path that does not exist, or runs through a file, is `not_found`, except where a write would
+create it.
 
 `exec`:
 
@@ -598,8 +598,10 @@ providers, and the sampler counts them as disk. Init makes `/run/lock` (1777), w
 `/run` hides and `/var/lock` points at. Then it links `/dev/fd`, `/dev/stdin`, `/dev/stdout` and
 `/dev/stderr` into `/proc/self/fd` where nothing is there yet, since devtmpfs has none of them.
 It brings up `lo` where it is down. With an `ip=` argument the kernel has brought `lo` up already,
-before `eth0`, so the step changes nothing there. It sets its own `oom_score_adj` to -1000, which
-the agent inherits.
+before `eth0`, so the step changes nothing there. It sets the hostname `bugnet`, and its own
+`RLIMIT_NOFILE` to 1048576, soft and hard, so the agent and every command it runs may open
+1048576 files, not the kernel's 1024. It sets its own `oom_score_adj` to -1000, which the agent
+inherits.
 
 Then it starts `/usr/local/lib/bugnet/bugnet-run agent` from `/` in a session of its own, with
 `PATH` and `HOME=/root`, stdin on `/dev/null`, stdout and stderr on `/dev/kmsg`, and every signal

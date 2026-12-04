@@ -59,6 +59,41 @@ func TestTmpStaysOnTheDisk(t *testing.T) {
 	}
 }
 
+// Servers and builds pass 1024 open files, and some tools fail on an empty hostname
+func TestGuestHostnameAndOpenFiles(t *testing.T) {
+	plan := GuestPlan()
+	if plan.Hostname != "bugnet" {
+		t.Errorf("the guest's hostname is %q, want bugnet", plan.Hostname)
+	}
+	if plan.OpenFiles != 1048576 {
+		t.Errorf("the guest's open files limit is %d, want 1048576", plan.OpenFiles)
+	}
+}
+
+// A plan without a hostname or a limit leaves both as they are
+func TestSetUpLeavesHostnameAndLimitAlone(t *testing.T) {
+	var before, after syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &before); err != nil {
+		t.Fatal(err)
+	}
+	name, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errs := setUp(t.TempDir(), Plan{}); len(errs) > 0 {
+		t.Fatalf("set up: %v", errs)
+	}
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("the open files limit went from %+v to %+v", before, after)
+	}
+	if got, err := os.Hostname(); err != nil || got != name {
+		t.Fatalf("the hostname went from %q to %q (%v)", name, got, err)
+	}
+}
+
 func TestRunLock(t *testing.T) {
 	want := []Dir{{Path: "/run/lock", Mode: 0o777 | fs.ModeSticky}}
 	if got := GuestPlan().Dirs; !slices.Equal(got, want) {

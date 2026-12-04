@@ -154,7 +154,7 @@ type Reader struct {
 	err  error           // the error that ended the stream
 }
 
-// NewReader returns a Reader over r, each limit at zero or below taking its default
+// NewReader returns a Reader over r, zero caps at defaults, and sets r's read deadline to Deadline
 func NewReader(r io.Reader, l Limits) *Reader {
 	l = l.withDefaults()
 	if d, ok := r.(interface{ SetReadDeadline(time.Time) error }); ok && !l.Deadline.IsZero() {

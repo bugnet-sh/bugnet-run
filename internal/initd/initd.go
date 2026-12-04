@@ -30,6 +30,10 @@ const (
 	guestPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 	// kmsg is the kernel log, which the guest's dmesg reads
 	kmsg = "/dev/kmsg"
+	// guestHostname is the name every self guest answers to
+	guestHostname = "bugnet"
+	// guestOpenFiles is the soft and hard open files limit of the agent and every command
+	guestOpenFiles = 1 << 20
 )
 
 // Mount is one filesystem init mounts, skipped where its target is a mount point already
@@ -61,6 +65,10 @@ type Plan struct {
 	Dirs       []Dir
 	Symlinks   []Symlink
 	Interfaces []string
+	// Hostname is the name init gives the system, empty leaving it as it is
+	Hostname string
+	// OpenFiles is init's soft and hard RLIMIT_NOFILE, which every child inherits, zero leaving it
+	OpenFiles uint64
 }
 
 // GuestPlan is the plan of a self guest, whose kernel set eth0 up from its ip= argument
@@ -89,6 +97,8 @@ func GuestPlan() Plan {
 			{Path: "/dev/stderr", Target: "/proc/self/fd/2"},
 		},
 		Interfaces: []string{"lo"},
+		Hostname:   guestHostname,
+		OpenFiles:  guestOpenFiles,
 	}
 }
 
@@ -168,6 +178,19 @@ func setUp(dir string, plan Plan) []error {
 	for _, name := range plan.Interfaces {
 		if err := linkUp(name); err != nil {
 			errs = append(errs, fmt.Errorf("bring up %s: %w", name, err))
+		}
+	}
+	if plan.Hostname != "" {
+		if err := setHostname(plan.Hostname); err != nil {
+			errs = append(errs, fmt.Errorf("set the hostname %s: %w", plan.Hostname, err))
+		}
+	}
+	if plan.OpenFiles > 0 {
+		// syscall.Setrlimit also stops Go from putting the old soft limit back in each child
+		lim := syscall.Rlimit{Cur: plan.OpenFiles, Max: plan.OpenFiles}
+		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {
+			errs = append(errs, fmt.Errorf("set the open files limit to %d: %w", plan.OpenFiles,
+				err))
 		}
 	}
 	return errs

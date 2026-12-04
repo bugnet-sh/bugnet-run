@@ -38,6 +38,11 @@ func mountPoint(dir string) bool {
 	return st.Dev != parent.Dev
 }
 
+// setHostname names the system in init's UTS namespace, as hostname NAME does
+func setHostname(name string) error {
+	return os.NewSyscallError("sethostname", syscall.Sethostname([]byte(name)))
+}
+
 // ifreqFlags is struct ifreq from linux/if.h with the flags member of its union
 type ifreqFlags struct {
 	Name  [syscall.IFNAMSIZ]byte
