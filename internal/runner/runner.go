@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -133,13 +134,21 @@ func runAgent(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return failed(stderr, err)
 	}
-	signal.Ignore(syscall.SIGHUP)
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	defer stop()
-	if err := agent.Serve(ctx, l, agent.Options{Root: *rootDir}); err != nil {
+	if err := serveAgent(l, *rootDir); err != nil {
 		return failed(stderr, err)
 	}
 	return exitOK
+}
+
+// serveAgent serves l until SIGTERM or an interrupt and outlives a SIGHUP
+func serveAgent(l net.Listener, root string) error {
+	// Catching SIGHUP leaves it at its default in every command, where ignoring it would not
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	return agent.Serve(ctx, l, agent.Options{Root: root})
 }
 
 /* Failures */

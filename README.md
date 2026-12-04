@@ -5,6 +5,8 @@ The in-sandbox command runner and its frame format.
 Run `make test`, `make lint` and `make build`. `make build` also writes static Linux binaries to
 `dist/bugnet-run-linux-amd64` and `dist/bugnet-run-linux-arm64`. Container tests run in Debian 12,
 Ubuntu 22.04 and 24.04 with `BUGNET_TEST_DOCKER=1 go test -run Container ./...` and skip otherwise.
+The agent's identity tests set the clock of the kernel under Docker, which on a Linux machine is
+that machine's own, so run them on a workstation and never on a server.
 
 ## Jobs
 
@@ -524,8 +526,11 @@ bytes or holding NUL is `invalid`. A path that does not exist, or runs through a
   stderr are `/dev/null`; stdout streams as it comes.
 - A command that cannot start, such as one missing from `PATH`, is `invalid`.
 - `exit` is the command's code, or 128 plus the signal that ended it.
-- Once the command exits, the call ends when stdout closes, when 100 ms pass with no output, or
-  1 s after the exit. A child left running keeps running.
+- Once the command exits, the call ends when stdout closes or when 100 ms pass with no output.
+  A child left behind that keeps writing keeps the call open until the host closes. A silent one
+  keeps running after the `end`, but the agent closes the pipe then, so its next write to stdout
+  gets `SIGPIPE`.
+- Commands start with `SIGHUP` at its default action, though the agent itself outlives one.
 - Any frame or a close from the host before the `end` kills the whole process group.
 
 Files:
@@ -541,14 +546,16 @@ Files:
   the path. `mode` takes permission bits only, and the file gets it exactly, whatever the umask.
   The file replaces the path by rename only once complete: for `write` at its last byte, for
   `open_write` when the host commits with an `end` frame of `{}` after the bytes. A wrong
-  `sha256`, a wrong byte count or a close before then leaves the old file and no temporary file.
+  `sha256`, a wrong byte count or a close before then leaves the old file and no temporary file,
+  but keeps the parents it made.
   A full disk is `no_space`. After refusing a write mid-stream, the agent drops what the host
   still sends for up to 5 s before it closes, so the host reads the `end` first.
 - `stat` uses `lstat`, so a final symlink is the link itself.
 - `list` walks breadth first down to `depth` levels, sorted by name within each batch of 1,024
   names, never into a symlink. It stops at `limit` entries, at 1,000 directories, or when the
   `end` would pass 64 KiB, and sets `truncated` when entries were left out. A name that is not
-  UTF-8 is left out and also sets `truncated`.
+  UTF-8 is left out and also sets `truncated`, as does a directory below `path` that cannot be
+  read.
 - `realpath` resolves like `realpath -m`: symlinks are followed one name at a time, and missing
   names are kept as written. Over 40 symlinks is `invalid`.
 

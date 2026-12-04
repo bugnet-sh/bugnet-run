@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -498,6 +499,73 @@ func TestExecEndsWhenABackgroundChildKeepsStdout(t *testing.T) {
 	}
 }
 
+// procState is the state letter of a process in /proc, empty once the process is gone
+func procState(t *testing.T, pid int) string {
+	t.Helper()
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if errors.Is(err, fs.ErrNotExist) {
+		return ""
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, ok := strings.Cut(string(b), ") ")
+	if !ok || rest == "" {
+		t.Fatalf("stat %q", b)
+	}
+	return rest[:1]
+}
+
+// An exited leader stays a zombie until the call ends, so a cancel never kills a reused group
+func TestExecKeepsTheLeaderUnreapedUntilTheGroupIsKilled(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("only Linux keeps an exited leader unreaped")
+	}
+	opt, _ := rooted(t)
+	c := serve(t, opt)
+	request(t, c, agentwire.Request{Call: agentwire.CallExec, Argv: []string{"sh", "-c",
+		"echo $$; while :; do sleep 0.02; echo x; done & exit 0"}})
+	rd := agentwire.NewReader(c, agentwire.DefaultLimits())
+	var out []byte
+	for !bytes.Contains(out, []byte("\n")) {
+		f, err := rd.Next()
+		if err != nil || f.Kind != agentwire.KindOut {
+			t.Fatalf("frame %q, %v before the pid", f.Kind, err)
+		}
+		out = append(out, f.Payload...)
+	}
+	line, _, _ := bytes.Cut(out, []byte("\n"))
+	pid, err := strconv.Atoi(string(line))
+	if err != nil {
+		t.Fatalf("pid %q: %v", line, err)
+	}
+	// Only a failed test kills the group itself, since a group gone may lend its number out
+	gone := false
+	defer func() {
+		if !gone {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for procState(t, pid) != "Z" {
+		if time.Now().After(deadline) {
+			t.Fatalf("the exited leader %d reads state %q, want a zombie", pid, procState(t, pid))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	_ = c.Close()
+	deadline = time.Now().Add(2 * time.Second)
+	for syscall.Kill(-pid, 0) == nil || procState(t, pid) != "" {
+		if time.Now().After(deadline) {
+			t.Fatalf("group %d still there 2 s after the cancel, leader %q", pid,
+				procState(t, pid))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	gone = true
+}
+
 /* Stat and realpath */
 
 func TestStatDoesNotFollowFinalSymlink(t *testing.T) {
@@ -939,6 +1007,31 @@ func TestListLeavesOutNamesTheWireCannotCarry(t *testing.T) {
 	if len(e.Entries) != 1 || e.Entries[0].Path != "/d/ok" || !e.Truncated {
 		t.Fatalf("entries %+v truncated %v", e.Entries, e.Truncated)
 	}
+}
+
+func TestListSaysSoWhenADirectoryCannotBeRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a directory of mode 0")
+	}
+	opt, root := rooted(t)
+	writeFile(t, filepath.Join(root, "d", "a"), nil, 0o644)
+	shut := filepath.Join(root, "d", "shut")
+	writeFile(t, filepath.Join(shut, "x"), nil, 0o644)
+	if err := os.Chmod(shut, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(shut, 0o755) }()
+
+	e := call(t, opt, agentwire.Request{Call: agentwire.CallList, Path: "/d", Depth: 2}).end(t)
+	var got []string
+	for _, en := range e.Entries {
+		got = append(got, en.Path)
+	}
+	if strings.Join(got, " ") != "/d/a /d/shut" || !e.Truncated {
+		t.Fatalf("listed %q truncated %v, want the two entries and truncated", got, e.Truncated)
+	}
+	wantCode(t, call(t, opt, agentwire.Request{Call: agentwire.CallList, Path: "/d/shut",
+		Depth: 1}).end(t), agentwire.CodeInvalid)
 }
 
 /* Serve */

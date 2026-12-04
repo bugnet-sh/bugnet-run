@@ -80,11 +80,16 @@ func TestContainerNoSpace(t *testing.T) {
 	go func() {
 		err := sendQuietly(c, agentwire.Request{Call: agentwire.CallOpenWrite, Path: "/f",
 			Size: int64(len(body)), Mode: 0o644, SHA256: sum(body)}, body)
-		closeWrite(t, c)
+		if cerr := c.(interface{ CloseWrite() error }).CloseWrite(); err == nil {
+			err = cerr
+		}
 		sent <- err
 	}()
 	e := collect(t, c).end(t)
-	<-sent
+	// The agent drains what follows a refusal, so the host gets every frame out
+	if err := <-sent; err != nil {
+		t.Fatalf("sending the write: %v", err)
+	}
 	wantCode(t, e, agentwire.CodeNoSpace)
 	if got := readFile(t, filepath.Join(dir, "f")); got != "old" {
 		t.Fatalf("a full disk left %q", got)
@@ -92,6 +97,7 @@ func TestContainerNoSpace(t *testing.T) {
 	noTemp(t, dir, "f")
 }
 
+// A no-op clock_settime would pass this test, TestContainerIdentityNeedsTheClock would not
 func TestContainerIdentity(t *testing.T) {
 	if !inside() {
 		runInside(t, "TestContainerIdentity", "--privileged")

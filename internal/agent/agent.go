@@ -37,7 +37,7 @@ const (
 type Options struct {
 	// Root maps every sandbox path under a directory, empty or / in a guest
 	Root string
-	// Now is the clock deadlines and frame pacing read, time.Now when nil
+	// Now replaces time.Now when set, so a skewed clock only moves where wall-clock deadlines land
 	Now func() time.Time
 }
 

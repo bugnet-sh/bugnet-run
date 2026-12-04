@@ -523,8 +523,12 @@ func (l *listing) walk(p, host string) error {
 		d := queue[0]
 		queue = queue[1:]
 		subs, more, err := l.readDir(d)
-		if err != nil && read == 0 {
-			return err
+		if err != nil {
+			if read == 0 {
+				return err
+			}
+			// A directory below the top that cannot be opened leaves the listing incomplete
+			l.truncated = true
 		}
 		queue = append(queue, subs...)
 		if !more {
@@ -567,6 +571,10 @@ func (l *listing) readDir(d dirAt) ([]dirAt, bool, error) {
 			}
 		}
 		if err != nil {
+			// A read that fails before the end keeps what came and says the listing is cut
+			if !errors.Is(err, io.EOF) {
+				l.truncated = true
+			}
 			return subs, true, nil
 		}
 	}

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
@@ -61,10 +62,10 @@ func (a *call) exec(req agentwire.Request) {
 		return
 	}
 	pgid := cmd.Process.Pid
-	exited := make(chan *os.ProcessState, 1)
+	exited := make(chan struct{})
 	go func() {
-		_ = cmd.Wait()
-		exited <- cmd.ProcessState
+		awaitExit(cmd)
+		close(exited)
 	}()
 	stop := make(chan struct{})
 	defer close(stop)
@@ -78,16 +79,14 @@ func (a *call) exec(req agentwire.Request) {
 		close(cancelled)
 	}()
 
-	state, ok := a.relay(r, &quiet, chunks, exited, cancelled)
-	if !ok {
+	if !a.relay(r, &quiet, chunks, exited, cancelled) {
+		// On Linux the leader is still unreaped, so no other group can hold its number here
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		if state == nil {
-			<-exited
-		}
+		reap(cmd, exited)
 		killGroup(pgid)
 		return
 	}
-	code, ok := exitCode(state)
+	code, ok := exitCode(reap(cmd, exited))
 	if !ok {
 		_ = a.end(agentwire.End{Code: agentwire.CodeInternal})
 		return
@@ -95,24 +94,23 @@ func (a *call) exec(req agentwire.Request) {
 	_ = a.end(agentwire.End{Exit: &code})
 }
 
-// relay sends stdout as out frames until the command has exited and its output has ended
+// relay sends stdout as out frames, true once the command has exited and its output has ended
 func (a *call) relay(
-	r *os.File, quiet *atomic.Bool, chunks <-chan []byte, exited <-chan *os.ProcessState,
-	cancelled <-chan struct{},
-) (*os.ProcessState, bool) {
+	r *os.File, quiet *atomic.Bool, chunks <-chan []byte, exited, cancelled <-chan struct{},
+) bool {
 	var (
-		state   *os.ProcessState
+		gone    bool
 		pending []byte
 		turn    <-chan time.Time
 	)
-	for chunks != nil || state == nil || len(pending) > 0 {
+	for chunks != nil || !gone || len(pending) > 0 {
 		if len(pending) > 0 && turn == nil {
 			if d := a.send.wait(); d > 0 {
 				turn = time.After(d)
 			} else {
 				n := min(len(pending), maxChunk)
 				if a.send.frame(agentwire.KindOut, pending[:n]) != nil {
-					return state, false
+					return false
 				}
 				pending = pending[:copy(pending, pending[n:])]
 				continue
@@ -130,20 +128,29 @@ func (a *call) relay(
 				continue
 			}
 			pending = append(pending, b...)
-		case s := <-exited:
-			state, exited = s, nil
+		case <-exited:
+			gone, exited = true, nil
 			quiet.Store(true)
 			// A read already waiting found the pipe empty, so its wait counts as quiet too
 			_ = r.SetReadDeadline(a.opt.now().Add(quietAfterExit))
 		case <-turn:
 			turn = nil
 		case <-cancelled:
-			return state, false
+			return false
 		case <-a.ctx.Done():
-			return state, false
+			return false
 		}
 	}
-	return state, true
+	return true
+}
+
+// reap collects the leader once it has exited and returns how it ended
+func reap(cmd *exec.Cmd, exited <-chan struct{}) *os.ProcessState {
+	<-exited
+	if cmd.ProcessState == nil {
+		_ = cmd.Wait()
+	}
+	return cmd.ProcessState
 }
 
 // killGroup kills the group again until it is empty, since a child forked during a kill escapes it
@@ -282,7 +289,11 @@ func unprotect() (func(), bool) {
 	if setOOMScore("0") != nil {
 		return nil, false
 	}
-	return func() { _ = setOOMScore(old) }, true
+	return func() {
+		if err := setOOMScore(old); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "bugnet-run: restore oom_score_adj %s: %v\n", old, err)
+		}
+	}, true
 }
 
 func setOOMScore(v string) error {
