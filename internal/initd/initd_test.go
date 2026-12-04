@@ -1,9 +1,10 @@
-package initd_test
+package initd
 
 import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,16 +15,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bugnet-sh/bugnet-run/internal/initd"
 	"github.com/bugnet-sh/bugnet-run/internal/sandbox"
 )
 
 func TestMountPlan(t *testing.T) {
-	plan := initd.GuestPlan()
+	plan := GuestPlan()
 	want := []struct{ target, fstype string }{
 		{"/proc", "proc"}, {"/sys", "sysfs"}, {"/dev", "devtmpfs"}, {"/dev/pts", "devpts"},
-		{"/dev/shm", "tmpfs"}, {"/run", "tmpfs"}, {"/tmp", "tmpfs"},
-		{"/sys/fs/cgroup", "cgroup2"},
+		{"/dev/shm", "tmpfs"}, {"/run", "tmpfs"}, {"/sys/fs/cgroup", "cgroup2"},
 	}
 	var got []string
 	for _, m := range plan.Mounts {
@@ -42,14 +41,53 @@ func TestMountPlan(t *testing.T) {
 			t.Errorf("%s allows setuid", m.Target)
 		}
 	}
-	// Builds and tests run programs they write under /tmp and in shared memory
-	for _, m := range plan.Mounts {
-		if (m.Target == "/tmp" || m.Target == "/dev/shm") && m.NoExec {
-			t.Errorf("%s is noexec", m.Target)
+	// Builds and tests run programs they write in shared memory
+	if shm := plan.Mounts[4]; shm.NoExec {
+		t.Errorf("%s is noexec", shm.Target)
+	}
+	if !slices.Equal(plan.Interfaces, []string{"lo"}) {
+		t.Fatalf("the plan brings up %q, want lo", plan.Interfaces)
+	}
+}
+
+// Files under /tmp take the disk the package sells, as on every other provider, never guest memory
+func TestTmpStaysOnTheDisk(t *testing.T) {
+	for _, m := range GuestPlan().Mounts {
+		if m.Target == "/tmp" {
+			t.Fatalf("the plan mounts %s on /tmp, want the root disk's own directory", m.FSType)
 		}
 	}
-	if !slices.Equal(plan.Links, []string{"lo"}) {
-		t.Fatalf("the plan brings up %q, want lo", plan.Links)
+}
+
+func TestRunLock(t *testing.T) {
+	want := []Dir{{Path: "/run/lock", Mode: 0o777 | fs.ModeSticky}}
+	if got := GuestPlan().Dirs; !slices.Equal(got, want) {
+		t.Fatalf("the plan makes %v, want %v", got, want)
+	}
+}
+
+// A directory is made with its exact mode whatever the umask, and one already there is kept
+func TestSetUpMakesDirs(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "run/kept"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mode := 0o777 | fs.ModeSticky
+	plan := Plan{Dirs: []Dir{{Path: "/run/lock", Mode: mode}, {Path: "/run/kept", Mode: mode}}}
+	if errs := setUp(root, plan); len(errs) > 0 {
+		t.Fatalf("set up: %v", errs)
+	}
+	for path, want := range map[string]fs.FileMode{"/run/lock": mode, "/run/kept": 0o700} {
+		info, err := os.Lstat(filepath.Join(root, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode(); got != want|fs.ModeDir {
+			t.Errorf("%s has mode %v, want %v", path, got, want|fs.ModeDir)
+		}
+	}
+	if errs := setUp(root, plan); len(errs) > 0 {
+		t.Fatalf("a second set up: %v", errs)
 	}
 }
 
@@ -59,7 +97,7 @@ func TestDevLinks(t *testing.T) {
 		"/dev/stdout": "/proc/self/fd/1", "/dev/stderr": "/proc/self/fd/2",
 	}
 	got := map[string]string{}
-	for _, s := range initd.GuestPlan().Symlinks {
+	for _, s := range GuestPlan().Symlinks {
 		got[s.Path] = s.Target
 	}
 	if len(got) != len(want) {
@@ -73,7 +111,7 @@ func TestDevLinks(t *testing.T) {
 }
 
 func TestGuestStartsTheRunnersAgent(t *testing.T) {
-	opt := initd.Guest()
+	opt := Guest()
 	if !slices.Equal(opt.Agent, []string{sandbox.RunnerPath, "agent"}) {
 		t.Fatalf("the guest's agent is %q", opt.Agent)
 	}
@@ -88,7 +126,7 @@ func TestGuestStartsTheRunnersAgent(t *testing.T) {
 
 func TestRespawnBackoff(t *testing.T) {
 	starts := filepath.Join(t.TempDir(), "starts")
-	run(t, initd.Options{Agent: agent("echo x >> '" + starts + "'"), Log: os.Stderr})
+	launch(t, Options{Agent: agent("echo x >> '" + starts + "'"), Log: os.Stderr})
 	var seen []time.Time
 	for end := time.Now().Add(2500 * time.Millisecond); time.Now().Before(end); {
 		for n := lineCount(starts); len(seen) < n; {
@@ -109,9 +147,9 @@ func TestRespawnBackoff(t *testing.T) {
 
 func TestStopEndsTheAgent(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "pid")
-	r := run(t, initd.Options{Agent: agent("echo $$ > '" + pidFile + "'; exec sleep 60"),
+	r := launch(t, Options{Agent: agent("echo $$ > '" + pidFile + "'; exec sleep 60"),
 		Log: os.Stderr})
-	pid := waitPid(t, pidFile, 5*time.Second)
+	pid := readPid(t, pidFile, 5*time.Second)
 	began := time.Now()
 	if code := r.stop(); code != 0 {
 		t.Fatalf("init returned %d", code)
@@ -127,9 +165,9 @@ func TestStopEndsTheAgent(t *testing.T) {
 // Without its catch, each of these ends a Go process, and PID 1 ending panics the kernel
 func TestSurvivesSignals(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "pid")
-	r := run(t, initd.Options{Agent: agent("echo $$ > '" + pidFile + "'; exec sleep 60"),
+	r := launch(t, Options{Agent: agent("echo $$ > '" + pidFile + "'; exec sleep 60"),
 		Log: os.Stderr})
-	pid := waitPid(t, pidFile, 5*time.Second)
+	pid := readPid(t, pidFile, 5*time.Second)
 	for _, sig := range []syscall.Signal{syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT,
 		syscall.SIGTERM, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGPIPE} {
 		if err := syscall.Kill(os.Getpid(), sig); err != nil {
@@ -145,7 +183,7 @@ func TestSurvivesSignals(t *testing.T) {
 	if err := syscall.Kill(pid, 0); err != nil {
 		t.Fatalf("the agent went on a signal to init: %v", err)
 	}
-	if got := waitPid(t, pidFile, time.Second); got != pid {
+	if got := readPid(t, pidFile, time.Second); got != pid {
 		t.Fatalf("the agent restarted as %d, want %d still running", got, pid)
 	}
 }
@@ -162,12 +200,12 @@ type running struct {
 	stop func() int
 }
 
-// run starts init with opt until the returned stop or the test's end
-func run(t *testing.T, opt initd.Options) *running {
+// launch runs init with opt until the returned stop or the test's end
+func launch(t *testing.T, opt Options) *running {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &running{done: make(chan int, 1)}
-	go func() { r.done <- initd.Run(ctx, opt) }()
+	go func() { r.done <- Run(ctx, opt) }()
 	var once sync.Once
 	code := -1
 	r.stop = func() int {
@@ -185,8 +223,8 @@ func run(t *testing.T, opt initd.Options) *running {
 	return r
 }
 
-// waitPid waits for path to hold a pid and returns the last one written
-func waitPid(t *testing.T, path string, d time.Duration) int {
+// readPid waits for path to hold a pid and returns the last one written
+func readPid(t *testing.T, path string, d time.Duration) int {
 	t.Helper()
 	for end := time.Now().Add(d); ; {
 		b, err := os.ReadFile(path)
@@ -199,7 +237,7 @@ func waitPid(t *testing.T, path string, d time.Duration) int {
 		if time.Now().After(end) {
 			t.Fatalf("no pid in %s within %v", path, d)
 		}
-		time.Sleep(5 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
 	}
 }
 

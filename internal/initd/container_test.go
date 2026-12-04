@@ -73,7 +73,7 @@ func TestContainerReapsOrphans(t *testing.T) {
 	pidIs1(t)
 	orphanFile := filepath.Join(t.TempDir(), "orphan")
 	script := "(sh -c 'echo $$ > " + orphanFile + "; sleep 0.5' &); exec sleep 600"
-	start(t, Options{Agent: []string{"/bin/sh", "-c", script}, Log: os.Stderr})
+	launch(t, Options{Agent: agent(script), Log: os.Stderr})
 	pid := readPid(t, orphanFile, 5*time.Second)
 	adopted := false
 	var zombie time.Time
@@ -110,8 +110,8 @@ func TestContainerRespawnsAgent(t *testing.T) {
 	}
 	pidIs1(t)
 	pids := filepath.Join(t.TempDir(), "pids")
-	r := start(t, Options{Agent: []string{"/bin/sh", "-c", "echo $$ >> " + pids +
-		"; exec sleep 600"}, Log: os.Stderr})
+	r := launch(t, Options{Agent: agent("echo $$ >> " + pids + "; exec sleep 600"),
+		Log: os.Stderr})
 	first := readPid(t, pids, 5*time.Second)
 	firstSeen := time.Now()
 	checkAgent(t, first)
@@ -160,8 +160,8 @@ func TestContainerNoSystemdServices(t *testing.T) {
 		t.Fatalf("before init the stale unit directory reads as %s", got)
 	}
 	ready := filepath.Join(t.TempDir(), "ready")
-	start(t, Options{Root: root, Plan: testPlan(t), Log: os.Stderr,
-		Agent: []string{"/bin/sh", "-c", "echo $$ > " + ready + "; exec sleep 600"}})
+	launch(t, Options{Root: root, Plan: testPlan(t), Log: os.Stderr,
+		Agent: agent("echo $$ > " + ready + "; exec sleep 600")})
 	readPid(t, ready, 5*time.Second)
 	if got := (sandbox.Supervisor{Root: r}).Init(); got != sandbox.InitSetsid {
 		t.Fatalf("in the guest services start under %s, want %s", got, sandbox.InitSetsid)
@@ -176,8 +176,8 @@ func TestContainerMounts(t *testing.T) {
 	root := mountRoot(t)
 	plan := testPlan(t)
 	ready := filepath.Join(t.TempDir(), "ready")
-	r := start(t, Options{Root: root, Plan: plan, Log: os.Stderr,
-		Agent: []string{"/bin/sh", "-c", "echo $$ > " + ready + "; exec sleep 600"}})
+	r := launch(t, Options{Root: root, Plan: plan, Log: os.Stderr,
+		Agent: agent("echo $$ > " + ready + "; exec sleep 600")})
 	readPid(t, ready, 5*time.Second)
 	if code := r.stop(); code != 0 {
 		t.Fatalf("init returned %d", code)
@@ -201,8 +201,8 @@ func TestContainerMounts(t *testing.T) {
 			}
 		}
 	}
-	for path, mode := range map[string]os.FileMode{"/tmp": 0o777 | os.ModeSticky,
-		"/dev/shm": 0o777 | os.ModeSticky, "/run": 0o755} {
+	for path, mode := range map[string]os.FileMode{"/dev/shm": 0o777 | os.ModeSticky,
+		"/run": 0o755, "/run/lock": 0o777 | os.ModeSticky} {
 		info, err := os.Stat(filepath.Join(root, path))
 		if err != nil {
 			t.Fatal(err)
@@ -283,35 +283,6 @@ func TestContainerLinkUp(t *testing.T) {
 
 /* Helpers */
 
-type running struct {
-	done chan int
-	stop func() int
-}
-
-// start runs init with opt until the returned stop or the test's end
-func start(t *testing.T, opt Options) *running {
-	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	r := &running{done: make(chan int, 1)}
-	go func() { r.done <- Run(ctx, opt) }()
-	stopped, code := false, -1
-	r.stop = func() int {
-		if stopped {
-			return code
-		}
-		stopped = true
-		cancel()
-		select {
-		case code = <-r.done:
-		case <-time.After(10 * time.Second):
-			t.Error("init did not return within 10 s of the cancel")
-		}
-		return code
-	}
-	t.Cleanup(func() { r.stop() })
-	return r
-}
-
 func pidIs1(t *testing.T) {
 	t.Helper()
 	if os.Getpid() != 1 {
@@ -363,24 +334,6 @@ func checkAgent(t *testing.T, pid int) {
 		if (k == "SigIgn" || k == "SigBlk") && strings.Trim(strings.TrimSpace(v), "0") != "" {
 			t.Fatalf("agent %d starts with %s %s", pid, k, strings.TrimSpace(v))
 		}
-	}
-}
-
-// readPid waits for path to hold a pid and returns the last one written
-func readPid(t *testing.T, path string, d time.Duration) int {
-	t.Helper()
-	for end := time.Now().Add(d); ; {
-		b, err := os.ReadFile(path)
-		lines := strings.Fields(string(b))
-		if err == nil && len(lines) > 0 {
-			if pid, err := strconv.Atoi(lines[len(lines)-1]); err == nil && pid > 1 {
-				return pid
-			}
-		}
-		if time.Now().After(end) {
-			t.Fatalf("no pid in %s within %v", path, d)
-		}
-		time.Sleep(2 * time.Millisecond)
 	}
 }
 

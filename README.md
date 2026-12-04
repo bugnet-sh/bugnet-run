@@ -577,8 +577,7 @@ undone.
 arguments, which are the words of the kernel command line the kernel did not take.
 `bugnet-run init` takes no flags. Either refuses with `bad_args` unless it runs as PID 1.
 
-It first mounts these, in order, skipping a target that is a mount point already, as `/dev` is
-when the kernel mounts it at boot:
+It first mounts these, in order, skipping a target that is a mount point already:
 
 | Target | Type | Options |
 |---|---|---|
@@ -588,13 +587,19 @@ when the kernel mounts it at boot:
 | `/dev/pts` | `devpts` | `nosuid,noexec`, `gid=5,mode=0620,ptmxmode=0666` |
 | `/dev/shm` | `tmpfs` | `nosuid,nodev`, `mode=1777` |
 | `/run` | `tmpfs` | `nosuid,nodev`, `mode=0755` |
-| `/tmp` | `tmpfs` | `nosuid,nodev`, `mode=1777` |
 | `/sys/fs/cgroup` | `cgroup2` | `nosuid,nodev,noexec` |
 
-Files under `/tmp`, `/run` and `/dev/shm` live in the guest's memory. Then it links `/dev/fd`,
-`/dev/stdin`, `/dev/stdout` and `/dev/stderr` into `/proc/self/fd` where nothing is there yet,
-since devtmpfs has none of them. It brings up `lo`, since the kernel's `ip=` argument sets up
-only `eth0`. It sets its own `oom_score_adj` to -1000, which the agent inherits.
+The guest kernel mounts `/dev` itself at boot (`CONFIG_DEVTMPFS_MOUNT`), without `nosuid`, so
+init leaves it as it is. The `/dev` row applies only to a kernel built without that option.
+
+Files under `/run` and `/dev/shm` live in the guest's memory. `/tmp` is no mount: it stays a
+directory of the root disk, so files there take the disk the package sells, as on the other
+providers, and the sampler counts them as disk. Init makes `/run/lock` (1777), which the fresh
+`/run` hides and `/var/lock` points at. Then it links `/dev/fd`, `/dev/stdin`, `/dev/stdout` and
+`/dev/stderr` into `/proc/self/fd` where nothing is there yet, since devtmpfs has none of them.
+It brings up `lo` where it is down. With an `ip=` argument the kernel has brought `lo` up already,
+before `eth0`, so the step changes nothing there. It sets its own `oom_score_adj` to -1000, which
+the agent inherits.
 
 Then it starts `/usr/local/lib/bugnet/bugnet-run agent` from `/` in a session of its own, with
 `PATH` and `HOME=/root`, stdin on `/dev/null`, stdout and stderr on `/dev/kmsg`, and every signal

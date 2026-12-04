@@ -114,7 +114,12 @@ func TestContainerBugnetInitAsPID1(t *testing.T) {
 	}
 	eq(t, inContainer(t, id, `tr '\0' ' ' < /proc/1/cmdline`), "/sbin/bugnet-init")
 	eq(t, inContainer(t, id, "cat /proc/1/oom_score_adj"), "-1000")
-	eq(t, inContainer(t, id, "stat -f -c %T /run /tmp"), "tmpfs\ntmpfs")
+	eq(t, inContainer(t, id, "stat -f -c %T /run"), "tmpfs")
+	eq(t, inContainer(t, id, "stat -c %a /run/lock"), "1777")
+	// /tmp stays on the root filesystem, the container's own here
+	if fs := inContainer(t, id, "stat -f -c %T /tmp"); fs == "tmpfs" {
+		t.Fatalf("init mounted %s on /tmp", fs)
+	}
 	inContainer(t, id, "test ! -e /run/systemd/system")
 	eq(t, docker(t, "inspect", "-f", "{{.State.Running}}", id), "true")
 }

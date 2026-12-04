@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	// Backoff is the least time between two starts of the agent
-	Backoff = time.Second
+	// backoff is the least time between two starts of the agent
+	backoff = time.Second
 	// stopGrace is how long a stopping agent has between SIGTERM and SIGKILL
 	stopGrace = 5 * time.Second
 	// killWait bounds the wait for the agent to go after SIGKILL
@@ -43,6 +43,12 @@ type Mount struct {
 	NoExec bool
 }
 
+// Dir is a directory init makes with exactly its mode where nothing exists yet
+type Dir struct {
+	Path string
+	Mode fs.FileMode
+}
+
 // Symlink is a link init makes where nothing exists yet
 type Symlink struct {
 	Path   string
@@ -51,10 +57,10 @@ type Symlink struct {
 
 // Plan is what init sets up before the agent starts, in this order
 type Plan struct {
-	Mounts   []Mount
-	Symlinks []Symlink
-	// Links are the network interfaces init brings up
-	Links []string
+	Mounts     []Mount
+	Dirs       []Dir
+	Symlinks   []Symlink
+	Interfaces []string
 }
 
 // GuestPlan is the plan of a self guest, whose kernel set eth0 up from its ip= argument
@@ -69,10 +75,12 @@ func GuestPlan() Plan {
 			// POSIX shared memory and semaphores, as Python's multiprocessing takes them
 			{Target: "/dev/shm", FSType: "tmpfs", Data: "mode=1777", NoSuid: true, NoDev: true},
 			{Target: "/run", FSType: "tmpfs", Data: "mode=0755", NoSuid: true, NoDev: true},
-			{Target: "/tmp", FSType: "tmpfs", Data: "mode=1777", NoSuid: true, NoDev: true},
 			{Target: "/sys/fs/cgroup", FSType: "cgroup2", NoSuid: true, NoDev: true,
 				NoExec: true},
+			// /tmp stays a directory of the root disk, so its files take the disk and not memory
 		},
+		// The fresh /run hides the image's /run/lock, where /var/lock points
+		Dirs: []Dir{{Path: "/run/lock", Mode: 0o777 | fs.ModeSticky}},
 		// devtmpfs has none of these, which shells and scripts open
 		Symlinks: []Symlink{
 			{Path: "/dev/fd", Target: "/proc/self/fd"},
@@ -80,7 +88,7 @@ func GuestPlan() Plan {
 			{Path: "/dev/stdout", Target: "/proc/self/fd/1"},
 			{Path: "/dev/stderr", Target: "/proc/self/fd/2"},
 		},
-		Links: []string{"lo"},
+		Interfaces: []string{"lo"},
 	}
 }
 
@@ -89,7 +97,7 @@ type Options struct {
 	// Root maps the plan's paths under a directory, empty meaning /
 	Root string
 	Plan Plan
-	// Agent is the agent's argv, its first word a path, kept running Backoff apart at least
+	// Agent is the agent's argv, its first word a path, kept running backoff apart at least
 	Agent []string
 	// Env is the agent's environment, nil meaning init's own
 	Env []string
@@ -147,17 +155,34 @@ func setUp(dir string, plan Plan) []error {
 			errs = append(errs, fmt.Errorf("mount %s on %s: %w", m.FSType, m.Target, err))
 		}
 	}
+	for _, d := range plan.Dirs {
+		if err := mkdir(root.Path(d.Path), d.Mode); err != nil {
+			errs = append(errs, fmt.Errorf("make %s: %w", d.Path, err))
+		}
+	}
 	for _, s := range plan.Symlinks {
 		if err := symlink(root.Path(s.Path), s.Target); err != nil {
 			errs = append(errs, fmt.Errorf("link %s: %w", s.Path, err))
 		}
 	}
-	for _, name := range plan.Links {
+	for _, name := range plan.Interfaces {
 		if err := linkUp(name); err != nil {
 			errs = append(errs, fmt.Errorf("bring up %s: %w", name, err))
 		}
 	}
 	return errs
+}
+
+// mkdir makes the directory path with mode whatever the umask, unless something is at path already
+func mkdir(path string, mode fs.FileMode) error {
+	err := os.Mkdir(path, mode)
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return os.Chmod(path, mode)
 }
 
 // symlink points path at target unless something is at path already
@@ -201,7 +226,7 @@ type keeper struct {
 	last time.Time
 }
 
-// loop reaps on every signal and starts the agent whenever none runs and Backoff has passed
+// loop reaps on every signal and starts the agent whenever none runs and backoff has passed
 func (k *keeper) loop(ctx context.Context) int {
 	var retry <-chan time.Time
 	for {
@@ -210,11 +235,11 @@ func (k *keeper) loop(ctx context.Context) int {
 			return k.stop()
 		}
 		if k.pid == 0 && len(k.opt.Agent) > 0 && retry == nil {
-			if time.Since(k.last) >= Backoff {
+			if time.Since(k.last) >= backoff {
 				k.start()
 			}
 			if k.pid == 0 {
-				retry = time.After(time.Until(k.last.Add(Backoff)))
+				retry = time.After(time.Until(k.last.Add(backoff)))
 			}
 		}
 		select {
