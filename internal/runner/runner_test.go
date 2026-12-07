@@ -854,6 +854,10 @@ func TestBadArgs(t *testing.T) {
 		{"egress", "remove"},
 		{"attach", "--job", "ok", "--out", "-1", "--err", "0", "--dir", dir},
 		{"cancel", "--dir", dir},
+		{"agent", "--port", "0"},
+		{"agent", "--port", "4294967296"},
+		{"agent", "--root", "relative/fs"},
+		{"agent", "extra"},
 	}
 	for _, args := range cases {
 		launch(t, nil, args...).collect(t, 0, 0).mustFail(t, frame.ReasonBadArgs, 2)

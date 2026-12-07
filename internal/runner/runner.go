@@ -2,22 +2,30 @@
 package runner
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
+	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 
+	"github.com/bugnet-sh/bugnet-run/agentwire"
 	"github.com/bugnet-sh/bugnet-run/frame"
+	"github.com/bugnet-sh/bugnet-run/internal/agent"
 	"github.com/bugnet-sh/bugnet-run/internal/egress"
 	"github.com/bugnet-sh/bugnet-run/internal/gate"
 	"github.com/bugnet-sh/bugnet-run/internal/harden"
+	"github.com/bugnet-sh/bugnet-run/internal/initd"
 	"github.com/bugnet-sh/bugnet-run/internal/sample"
+	"github.com/bugnet-sh/bugnet-run/internal/sandbox"
 	"github.com/bugnet-sh/bugnet-run/internal/setup"
 	"github.com/bugnet-sh/bugnet-run/internal/sshup"
 	"github.com/bugnet-sh/bugnet-run/internal/xfer"
@@ -53,6 +61,20 @@ const (
 	stateExited  = "exited"
 	stateLost    = "lost"
 )
+
+// initName is the name the kernel runs bugnet-run by as a guest's init
+const initName = "bugnet-init"
+
+// Main runs bugnet-run as argv names it, init under initName whatever arguments the kernel passed
+func Main(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) > 0 && filepath.Base(argv[0]) == initName {
+		return runInit(nil, stdout, stderr)
+	}
+	if len(argv) == 0 {
+		return Run(nil, stdout, stderr)
+	}
+	return Run(argv[1:], stdout, stderr)
+}
 
 // Run executes the subcommand named by args[0] and returns the process exit status
 func Run(args []string, stdout, stderr io.Writer) int {
@@ -95,6 +117,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return xfer.StageOut(rest, stdout, stderr)
 	case "place":
 		return xfer.Place(rest, stdout, stderr)
+	case "agent":
+		return runAgent(rest, stdout, stderr)
+	case "init":
+		return runInit(rest, stdout, stderr)
 	case "ping":
 		if err := frame.Encode(stdout, frame.Frame{Kind: frame.KindPong}); err != nil {
 			return failed(stderr, err)
@@ -103,6 +129,56 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	default:
 		return badArgs(stdout, stderr, fmt.Errorf("unknown subcommand %q", name))
 	}
+}
+
+/* Agent */
+
+// runAgent answers the host's calls on vsock until SIGTERM or an interrupt
+func runAgent(args []string, stdout, stderr io.Writer) int {
+	flags := newFlags("agent")
+	port := flags.Uint("port", agentwire.Port, "vsock port to listen on")
+	rootDir := flags.String("root", "", "directory every sandbox path maps under")
+	if err := parseFlags(flags, args); err != nil {
+		return badArgs(stdout, stderr, err)
+	}
+	if *port == 0 || *port > math.MaxUint32 {
+		return badArgs(stdout, stderr, fmt.Errorf("port %d", *port))
+	}
+	if _, err := sandbox.NewRoot(*rootDir); err != nil {
+		return badArgs(stdout, stderr, err)
+	}
+	l, err := agent.ListenVsock(uint32(*port))
+	if err != nil {
+		return failed(stderr, err)
+	}
+	if err := serveAgent(l, *rootDir); err != nil {
+		return failed(stderr, err)
+	}
+	return exitOK
+}
+
+// serveAgent serves l until SIGTERM or an interrupt and outlives a SIGHUP
+func serveAgent(l net.Listener, root string) error {
+	// Catching SIGHUP leaves it at its default in every command, where ignoring it would not
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	return agent.Serve(ctx, l, agent.Options{Root: root})
+}
+
+/* Init */
+
+// runInit becomes a self guest's init, which only PID 1 may be, and never returns there
+func runInit(args []string, stdout, stderr io.Writer) int {
+	if err := parseFlags(newFlags("init"), args); err != nil {
+		return badArgs(stdout, stderr, err)
+	}
+	if pid := os.Getpid(); pid != 1 {
+		return badArgs(stdout, stderr, fmt.Errorf("init runs only as PID 1, not pid %d", pid))
+	}
+	return initd.Run(context.Background(), initd.Guest())
 }
 
 /* Failures */

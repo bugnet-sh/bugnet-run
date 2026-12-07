@@ -8,5 +8,5 @@ import (
 )
 
 func main() {
-	os.Exit(runner.Run(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(runner.Main(os.Args, os.Stdout, os.Stderr))
 }
