@@ -1120,9 +1120,14 @@ func TestServe(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve kept running after its context ended")
 	}
-	if pgid > 0 && syscall.Kill(-pgid, 0) == nil {
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		t.Fatal("an exec outlived Serve")
+	// Serve reaps only the leader, so the killed member may linger briefly until init reaps it
+	deadline := time.Now().Add(2 * time.Second)
+	for pgid > 0 && syscall.Kill(-pgid, 0) == nil {
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			t.Fatal("an exec outlived Serve by 2 s")
+		}
+		time.Sleep(time.Millisecond)
 	}
 
 	if err := agent.Serve(context.Background(), l, agent.Options{}); err == nil {
